@@ -1275,7 +1275,7 @@ public class FileNestGUI {
     // END: createCleanedCopies
     }
 
-    // START: importFiles - Imports selected PC files in a background worker so large files do not freeze the GUI.
+    // START: importFiles - Runs imports in the background, allows normal GUI use, and supports cancellation.
     private void importFiles() {
         JFileChooser chooser = new JFileChooser();
         chooser.setDialogTitle("Select files to add to FileNest");
@@ -1295,31 +1295,34 @@ public class FileNestGUI {
         final File[] filesToImport = selected.clone();
         final String targetFolderId = currentFolderId;
 
-        // The modal progress dialog remains responsive while file copying and SHA-256 hashing run in the background.
-        JDialog progressDialog = new JDialog(frame, "Importing files", true);
+        // Non-modal progress window: the user can continue using the main FileNest window.
+        JDialog progressDialog = new JDialog(frame, "Importing files", false);
         progressDialog.setDefaultCloseOperation(JDialog.DO_NOTHING_ON_CLOSE);
         progressDialog.setLayout(new BorderLayout(12, 12));
         progressDialog.setResizable(false);
         JPanel progressPanel = new JPanel(new BorderLayout(8, 8));
-        progressPanel.setBorder(new EmptyBorder(16, 18, 16, 18));
+        progressPanel.setBorder(new EmptyBorder(16, 18, 12, 18));
         JLabel progressLabel = new JLabel("Preparing to import files...");
         JProgressBar progressBar = new JProgressBar(0, filesToImport.length);
         progressBar.setStringPainted(true);
         progressBar.setString("0 / " + filesToImport.length + " files");
+        JButton cancelButton = createButton("Cancel Import", false);
         progressPanel.add(progressLabel, BorderLayout.NORTH);
         progressPanel.add(progressBar, BorderLayout.CENTER);
+        progressPanel.add(cancelButton, BorderLayout.SOUTH);
         progressDialog.add(progressPanel, BorderLayout.CENTER);
         progressDialog.pack();
         progressDialog.setLocationRelativeTo(frame);
 
         SwingWorker<String, String> importer = new SwingWorker<>() {
+            private int added;
+            private int skipped;
+            private final List<String> failures = new ArrayList<>();
+
             @Override
             protected String doInBackground() {
-                int added = 0;
-                int skipped = 0;
-                List<String> failures = new ArrayList<>();
-
                 for (int i = 0; i < filesToImport.length; i++) {
+                    if (isCancelled()) break;
                     File source = filesToImport[i];
                     publish("Processing " + (i + 1) + " of " + filesToImport.length + ": "
                             + (source == null ? "(unknown file)" : source.getName())
@@ -1330,10 +1333,13 @@ public class FileNestGUI {
                     } else {
                         int previousCount = fs.records.size();
                         try {
-                            fs.addPhysicalFile(targetFolderId, source.toPath(), copy);
+                            fs.addPhysicalFile(targetFolderId, source.toPath(), copy, this::isCancelled);
                             if (fs.records.size() > previousCount) added++;
-                            else skipped++; // A direct-access path may already be registered.
+                            else skipped++;
+                        } catch (java.util.concurrent.CancellationException ex) {
+                            break;
                         } catch (IOException | RuntimeException ex) {
+                            if (isCancelled()) break;
                             String reason = ex.getMessage() == null ? ex.getClass().getSimpleName() : ex.getMessage();
                             failures.add(source.getName() + " — " + reason);
                         }
@@ -1345,6 +1351,7 @@ public class FileNestGUI {
                         .append("Added: ").append(added)
                         .append("\nSkipped / already registered: ").append(skipped)
                         .append("\nFailed: ").append(failures.size());
+                if (isCancelled()) summary.append("\nImport cancelled. Completed files were kept; the file being processed was discarded.");
                 int shown = Math.min(12, failures.size());
                 if (shown > 0) {
                     summary.append("\n\nFiles that could not be imported:");
@@ -1362,16 +1369,20 @@ public class FileNestGUI {
             @Override
             protected void done() {
                 progressDialog.dispose();
+                refreshAll();
+                if (isCancelled()) {
+                    status("Import cancelled. Completed files were kept.");
+                    return;
+                }
                 try {
                     String summary = get();
-                    refreshAll();
                     boolean hasFailures = !summary.contains("Failed: 0");
                     JOptionPane.showMessageDialog(frame, summary, "Import results",
                             hasFailures ? JOptionPane.WARNING_MESSAGE : JOptionPane.INFORMATION_MESSAGE);
                     status("Import finished. " + summary.replace('\n', ' '));
                 } catch (InterruptedException ex) {
                     Thread.currentThread().interrupt();
-                    JOptionPane.showMessageDialog(frame, "Import was interrupted.", "Import", JOptionPane.WARNING_MESSAGE);
+                    status("Import was interrupted.");
                 } catch (java.util.concurrent.ExecutionException ex) {
                     Throwable cause = ex.getCause() == null ? ex : ex.getCause();
                     JOptionPane.showMessageDialog(frame, "Import failed: " + cause.getMessage(),
@@ -1380,6 +1391,11 @@ public class FileNestGUI {
             }
         };
 
+        cancelButton.addActionListener(e -> {
+            cancelButton.setEnabled(false);
+            cancelButton.setText("Cancelling...");
+            importer.cancel(true);
+        });
         importer.addPropertyChangeListener(event -> {
             if ("progress".equals(event.getPropertyName())) {
                 int value = (Integer) event.getNewValue();
