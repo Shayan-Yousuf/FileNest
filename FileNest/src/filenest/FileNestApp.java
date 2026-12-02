@@ -224,12 +224,17 @@ public class FileNestApp {
 
         // START: addPhysicalFile - Handles the addPhysicalFile operation in the FileNest application.
         FileRecord addPhysicalFile(String folderId, Path source, boolean copy) throws IOException {
-            return addPhysicalFile(folderId, source, copy, () -> Thread.currentThread().isInterrupted());
+            return addPhysicalFile(folderId, source, copy, () -> Thread.currentThread().isInterrupted(), percent -> {});
         }
 
-        // Cancellable import overload. The cancellation check is polled during copy and hashing.
+        // Cancellable import overload with byte-level progress reporting.
         FileRecord addPhysicalFile(String folderId, Path source, boolean copy,
                 java.util.function.BooleanSupplier cancelled) throws IOException {
+            return addPhysicalFile(folderId, source, copy, cancelled, percent -> {});
+        }
+
+        FileRecord addPhysicalFile(String folderId, Path source, boolean copy,
+                java.util.function.BooleanSupplier cancelled, java.util.function.IntConsumer progress) throws IOException {
             checkImportCancelled(cancelled);
             Path original = source.toAbsolutePath().normalize();
             if (!Files.isRegularFile(original) || !Files.isReadable(original))
@@ -260,7 +265,7 @@ public class FileNestApp {
                     try {
                         // The destination was atomically reserved with createFile, so another
                         // import cannot claim the same name between selection and copying.
-                        copyPhysicalFile(original, stored, cancelled);
+                        copyPhysicalFile(original, stored, cancelled, percent -> progress.accept(percent / 2));
                         copied = true;
                     } catch (IOException | RuntimeException ex) {
                         try { Files.deleteIfExists(stored); }
@@ -276,7 +281,7 @@ public class FileNestApp {
                 long size = Files.size(stored);
                 if (size > capacityBytes - totalSize())
                     throw new IllegalArgumentException("The FileNest 10 GB simulated capacity would be exceeded.");
-                String fingerprint = hashPhysicalFile(stored, cancelled);
+                String fingerprint = hashPhysicalFile(stored, cancelled, percent -> progress.accept(copy ? 50 + percent / 2 : percent));
                 String id = UUID.randomUUID().toString();
                 FileNode node = new FileNode(id, name, folder);
                 FileRecord record = new FileRecord(id, name, folderId, size, "", stored.toString(), copy, fingerprint);
@@ -316,7 +321,10 @@ public class FileNestApp {
 
         // Copies in chunks so cancellation can stop a large video without waiting for the full copy.
         private void copyPhysicalFile(Path source, Path destination,
-                java.util.function.BooleanSupplier cancelled) throws IOException {
+                java.util.function.BooleanSupplier cancelled, java.util.function.IntConsumer progress) throws IOException {
+            long totalBytes = Math.max(1L, Files.size(source));
+            long copiedBytes = 0L;
+            int lastReported = -1;
             try (InputStream in = Files.newInputStream(source);
                  OutputStream out = Files.newOutputStream(destination, java.nio.file.StandardOpenOption.WRITE,
                          java.nio.file.StandardOpenOption.TRUNCATE_EXISTING)) {
@@ -325,9 +333,16 @@ public class FileNestApp {
                 while ((read = in.read(buffer)) != -1) {
                     checkImportCancelled(cancelled);
                     out.write(buffer, 0, read);
+                    copiedBytes += read;
+                    int percent = (int) Math.min(100L, copiedBytes * 100L / totalBytes);
+                    if (percent != lastReported) {
+                        progress.accept(percent);
+                        lastReported = percent;
+                    }
                 }
             }
             checkImportCancelled(cancelled);
+            progress.accept(100);
             try {
                 Files.setLastModifiedTime(destination, Files.getLastModifiedTime(source));
             } catch (IOException ignored) {
@@ -364,17 +379,32 @@ public class FileNestApp {
         }
 
         private String hashPhysicalFile(Path file, java.util.function.BooleanSupplier cancelled) throws IOException {
+            return hashPhysicalFile(file, cancelled, percent -> {});
+        }
+
+        private String hashPhysicalFile(Path file, java.util.function.BooleanSupplier cancelled,
+                java.util.function.IntConsumer progress) throws IOException {
             try {
                 MessageDigest digest = MessageDigest.getInstance("SHA-256");
+                long totalBytes = Math.max(1L, Files.size(file));
+                long hashedBytes = 0L;
+                int lastReported = -1;
                 try (InputStream in = Files.newInputStream(file)) {
-                    byte[] buffer = new byte[8192];
+                    byte[] buffer = new byte[1024 * 1024];
                     int read;
                     while ((read = in.read(buffer)) != -1) {
                         checkImportCancelled(cancelled);
                         digest.update(buffer, 0, read);
+                        hashedBytes += read;
+                        int percent = (int) Math.min(100L, hashedBytes * 100L / totalBytes);
+                        if (percent != lastReported) {
+                            progress.accept(percent);
+                            lastReported = percent;
+                        }
                     }
                 }
                 checkImportCancelled(cancelled);
+                progress.accept(100);
                 return HexFormat.of().formatHex(digest.digest());
             } catch (NoSuchAlgorithmException ex) {
                 throw new IllegalStateException("SHA-256 is unavailable.", ex);
