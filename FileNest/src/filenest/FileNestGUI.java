@@ -1314,9 +1314,9 @@ public class FileNestGUI {
         progressDialog.pack();
         progressDialog.setLocationRelativeTo(frame);
 
+        final java.util.concurrent.atomic.AtomicBoolean cancelRequested =
+                new java.util.concurrent.atomic.AtomicBoolean(false);
         SwingWorker<String, String> importer = new SwingWorker<>() {
-            private final java.util.concurrent.atomic.AtomicBoolean cancelRequested =
-                    new java.util.concurrent.atomic.AtomicBoolean(false);
             private int added;
             private int skipped;
             private final List<String> failures = new ArrayList<>();
@@ -1396,7 +1396,7 @@ public class FileNestGUI {
         cancelButton.addActionListener(e -> {
             cancelButton.setEnabled(false);
             cancelButton.setText("Cancelling...");
-            importer.cancelRequested.set(true);
+            cancelRequested.set(true);
         });
         importer.addPropertyChangeListener(event -> {
             if ("progress".equals(event.getPropertyName())) {
