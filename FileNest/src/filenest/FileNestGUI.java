@@ -1275,7 +1275,7 @@ public class FileNestGUI {
     // END: createCleanedCopies
     }
 
-    // START: importFiles - Imports selected PC files using either Copy into FileNest or Direct Access mode.
+    // START: importFiles - Imports selected PC files in a background worker so large files do not freeze the GUI.
     private void importFiles() {
         JFileChooser chooser = new JFileChooser();
         chooser.setDialogTitle("Select files to add to FileNest");
@@ -1290,44 +1290,105 @@ public class FileNestGUI {
                 "Import mode", JOptionPane.DEFAULT_OPTION, JOptionPane.QUESTION_MESSAGE,
                 null, choices, choices[0]);
         if (choice < 0 || choice == 2) return;
-        boolean copy = choice == 0;
 
-        // Best-effort batch: one failed file must not cancel the remaining imports.
-        int added = 0;
-        int skipped = 0;
-        List<String> failures = new ArrayList<>();
-        for (File source : selected) {
-            if (source == null || !source.isFile()) {
-                failures.add((source == null ? "(unknown file)" : source.getName())
-                        + " — unavailable or not a regular file");
-                continue;
-            }
-            int previousCount = fs.records.size();
-            try {
-                fs.addPhysicalFile(currentFolderId, source.toPath(), copy);
-                if (fs.records.size() > previousCount) added++;
-                else skipped++; // A direct-access path may already be registered.
-            } catch (IOException | RuntimeException ex) {
-                String reason = ex.getMessage() == null ? ex.getClass().getSimpleName() : ex.getMessage();
-                failures.add(source.getName() + " — " + reason);
-            }
-        }
+        final boolean copy = choice == 0;
+        final File[] filesToImport = selected.clone();
+        final String targetFolderId = currentFolderId;
 
-        refreshAll();
-        StringBuilder summary = new StringBuilder()
-                .append("Added: ").append(added)
-                .append("\nSkipped / already registered: ").append(skipped)
-                .append("\nFailed: ").append(failures.size());
-        int shown = Math.min(12, failures.size());
-        if (shown > 0) {
-            summary.append("\n\nFiles that could not be imported:");
-            for (int i = 0; i < shown; i++) summary.append("\n• ").append(failures.get(i));
-            if (failures.size() > shown) summary.append("\n…and ").append(failures.size() - shown).append(" more.");
-        }
-        JOptionPane.showMessageDialog(frame, summary.toString(), "Import results",
-                failures.isEmpty() ? JOptionPane.INFORMATION_MESSAGE : JOptionPane.WARNING_MESSAGE);
-        status("Import finished: " + added + " added, " + skipped + " skipped, "
-                + failures.size() + " failed.");
+        // The modal progress dialog remains responsive while file copying and SHA-256 hashing run in the background.
+        JDialog progressDialog = new JDialog(frame, "Importing files", true);
+        progressDialog.setDefaultCloseOperation(JDialog.DO_NOTHING_ON_CLOSE);
+        progressDialog.setLayout(new BorderLayout(12, 12));
+        progressDialog.setResizable(false);
+        JPanel progressPanel = new JPanel(new BorderLayout(8, 8));
+        progressPanel.setBorder(new EmptyBorder(16, 18, 16, 18));
+        JLabel progressLabel = new JLabel("Preparing to import files...");
+        JProgressBar progressBar = new JProgressBar(0, filesToImport.length);
+        progressBar.setStringPainted(true);
+        progressBar.setString("0 / " + filesToImport.length + " files");
+        progressPanel.add(progressLabel, BorderLayout.NORTH);
+        progressPanel.add(progressBar, BorderLayout.CENTER);
+        progressDialog.add(progressPanel, BorderLayout.CENTER);
+        progressDialog.pack();
+        progressDialog.setLocationRelativeTo(frame);
+
+        SwingWorker<String, String> importer = new SwingWorker<>() {
+            @Override
+            protected String doInBackground() {
+                int added = 0;
+                int skipped = 0;
+                List<String> failures = new ArrayList<>();
+
+                for (int i = 0; i < filesToImport.length; i++) {
+                    File source = filesToImport[i];
+                    publish("Processing " + (i + 1) + " of " + filesToImport.length + ": "
+                            + (source == null ? "(unknown file)" : source.getName())
+                            + " — copying / calculating SHA-256...");
+                    if (source == null || !source.isFile()) {
+                        failures.add((source == null ? "(unknown file)" : source.getName())
+                                + " — unavailable or not a regular file");
+                    } else {
+                        int previousCount = fs.records.size();
+                        try {
+                            fs.addPhysicalFile(targetFolderId, source.toPath(), copy);
+                            if (fs.records.size() > previousCount) added++;
+                            else skipped++; // A direct-access path may already be registered.
+                        } catch (IOException | RuntimeException ex) {
+                            String reason = ex.getMessage() == null ? ex.getClass().getSimpleName() : ex.getMessage();
+                            failures.add(source.getName() + " — " + reason);
+                        }
+                    }
+                    setProgress((int) Math.round((i + 1) * 100.0 / filesToImport.length));
+                }
+
+                StringBuilder summary = new StringBuilder()
+                        .append("Added: ").append(added)
+                        .append("\nSkipped / already registered: ").append(skipped)
+                        .append("\nFailed: ").append(failures.size());
+                int shown = Math.min(12, failures.size());
+                if (shown > 0) {
+                    summary.append("\n\nFiles that could not be imported:");
+                    for (int i = 0; i < shown; i++) summary.append("\n• ").append(failures.get(i));
+                    if (failures.size() > shown) summary.append("\n…and ").append(failures.size() - shown).append(" more.");
+                }
+                return summary.toString();
+            }
+
+            @Override
+            protected void process(List<String> messages) {
+                if (!messages.isEmpty()) progressLabel.setText(messages.get(messages.size() - 1));
+            }
+
+            @Override
+            protected void done() {
+                progressDialog.dispose();
+                try {
+                    String summary = get();
+                    refreshAll();
+                    boolean hasFailures = !summary.contains("Failed: 0");
+                    JOptionPane.showMessageDialog(frame, summary, "Import results",
+                            hasFailures ? JOptionPane.WARNING_MESSAGE : JOptionPane.INFORMATION_MESSAGE);
+                    status("Import finished. " + summary.replace('\n', ' '));
+                } catch (InterruptedException ex) {
+                    Thread.currentThread().interrupt();
+                    JOptionPane.showMessageDialog(frame, "Import was interrupted.", "Import", JOptionPane.WARNING_MESSAGE);
+                } catch (java.util.concurrent.ExecutionException ex) {
+                    Throwable cause = ex.getCause() == null ? ex : ex.getCause();
+                    JOptionPane.showMessageDialog(frame, "Import failed: " + cause.getMessage(),
+                            "Import error", JOptionPane.ERROR_MESSAGE);
+                }
+            }
+        };
+
+        importer.addPropertyChangeListener(event -> {
+            if ("progress".equals(event.getPropertyName())) {
+                int value = (Integer) event.getNewValue();
+                progressBar.setValue(value);
+                progressBar.setString(value + "%");
+            }
+        });
+        importer.execute();
+        progressDialog.setVisible(true);
     // END: importFiles
     }
 
