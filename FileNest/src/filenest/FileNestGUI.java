@@ -1303,9 +1303,9 @@ public class FileNestGUI {
         JPanel progressPanel = new JPanel(new BorderLayout(8, 8));
         progressPanel.setBorder(new EmptyBorder(16, 18, 12, 18));
         JLabel progressLabel = new JLabel("Preparing to import files...");
-        JProgressBar progressBar = new JProgressBar(0, filesToImport.length);
+        JProgressBar progressBar = new JProgressBar(0, 100);
         progressBar.setStringPainted(true);
-        progressBar.setString("0 / " + filesToImport.length + " files");
+        progressBar.setString("0%");
         JButton cancelButton = createButton("Cancel Import", false);
         progressPanel.add(progressLabel, BorderLayout.NORTH);
         progressPanel.add(progressBar, BorderLayout.CENTER);
