@@ -1519,28 +1519,46 @@ public class FileNestGUI {
     // END: deleteSelected
     }
 
-    // START: searchFiles - Searches file names with the Trie and folder names in the folder index.
+    // START: searchFiles - Searches file and folder names by prefix or by text anywhere in the name.
     private void searchFiles() {
         String query = searchField.getText().trim();
         if (query.isEmpty()) { refreshTable(); return; }
 
         String normalizedQuery = query.toLowerCase(Locale.ROOT);
-        List<FsNode> results = new ArrayList<>();
+        Map<String, FsNode> matchingNodes = new LinkedHashMap<>();
 
-        // STEP 1 - Retrieve matching files efficiently from the Trie prefix index.
+        // STEP 1 - Use the Trie for fast prefix matches among files.
         for (FileRecord record : fs.searchPrefix(query)) {
-            try { results.add(fs.findNode(record.id)); }
-            catch (RuntimeException ignored) { /* Skip stale file-index entries. */ }
-        }
-
-        // STEP 2 - Include folders whose names start with the same case-insensitive prefix.
-        for (FolderNode folder : fs.folders.values()) {
-            if (folder != fs.root && folder.name.toLowerCase(Locale.ROOT).startsWith(normalizedQuery)) {
-                results.add(folder);
+            try {
+                FsNode node = fs.findNode(record.id);
+                matchingNodes.put(node.id, node);
+            } catch (RuntimeException ignored) {
+                /* Skip stale file-index entries. */
             }
         }
 
-        // STEP 3 - Display files and folders together in alphabetical order.
+        // STEP 2 - Also check every file name for an in-between (contains) match.
+        // This allows a search such as "report" to find a file named "Old Report.pdf".
+        for (FileRecord record : fs.records.values()) {
+            if (record.name.toLowerCase(Locale.ROOT).contains(normalizedQuery)) {
+                try {
+                    FsNode node = fs.findNode(record.id);
+                    matchingNodes.put(node.id, node);
+                } catch (RuntimeException ignored) {
+                    /* Skip stale file-index entries. */
+                }
+            }
+        }
+
+        // STEP 3 - Include folders when the query appears anywhere in the folder name.
+        for (FolderNode folder : fs.folders.values()) {
+            if (folder != fs.root && folder.name.toLowerCase(Locale.ROOT).contains(normalizedQuery)) {
+                matchingNodes.put(folder.id, folder);
+            }
+        }
+
+        // STEP 4 - Display unique file/folder results together in alphabetical order.
+        List<FsNode> results = new ArrayList<>(matchingNodes.values());
         results.sort(Comparator.comparing(node -> node.name.toLowerCase(Locale.ROOT)));
         tableModel.setRowCount(0);
         for (FsNode node : results) {
@@ -1555,7 +1573,7 @@ public class FileNestGUI {
                 }
             }
         }
-        status(results.size() + " file/folder result(s) for prefix \"" + query + "\".");
+        status(results.size() + " file/folder result(s) containing \"" + query + "\".");
     // END: searchFiles
     }
 
