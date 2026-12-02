@@ -1334,8 +1334,11 @@ public class FileNestGUI {
                                 + " — unavailable or not a regular file");
                     } else {
                         int previousCount = fs.records.size();
+                        final int fileIndex = i;
                         try {
-                            fs.addPhysicalFile(targetFolderId, source.toPath(), copy, cancelRequested::get);
+                            fs.addPhysicalFile(targetFolderId, source.toPath(), copy, cancelRequested::get,
+                                    filePercent -> setProgress((int) Math.min(99,
+                                            Math.round((fileIndex * 100.0 + filePercent) / filesToImport.length))));
                             if (fs.records.size() > previousCount) added++;
                             else skipped++;
                         } catch (java.util.concurrent.CancellationException ex) {
