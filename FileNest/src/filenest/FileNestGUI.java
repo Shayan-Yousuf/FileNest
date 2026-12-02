@@ -1315,6 +1315,8 @@ public class FileNestGUI {
         progressDialog.setLocationRelativeTo(frame);
 
         SwingWorker<String, String> importer = new SwingWorker<>() {
+            private final java.util.concurrent.atomic.AtomicBoolean cancelRequested =
+                    new java.util.concurrent.atomic.AtomicBoolean(false);
             private int added;
             private int skipped;
             private final List<String> failures = new ArrayList<>();
@@ -1322,7 +1324,7 @@ public class FileNestGUI {
             @Override
             protected String doInBackground() {
                 for (int i = 0; i < filesToImport.length; i++) {
-                    if (isCancelled()) break;
+                    if (cancelRequested.get()) break;
                     File source = filesToImport[i];
                     publish("Processing " + (i + 1) + " of " + filesToImport.length + ": "
                             + (source == null ? "(unknown file)" : source.getName())
@@ -1333,13 +1335,13 @@ public class FileNestGUI {
                     } else {
                         int previousCount = fs.records.size();
                         try {
-                            fs.addPhysicalFile(targetFolderId, source.toPath(), copy, this::isCancelled);
+                            fs.addPhysicalFile(targetFolderId, source.toPath(), copy, cancelRequested::get);
                             if (fs.records.size() > previousCount) added++;
                             else skipped++;
                         } catch (java.util.concurrent.CancellationException ex) {
                             break;
                         } catch (IOException | RuntimeException ex) {
-                            if (isCancelled()) break;
+                            if (cancelRequested.get()) break;
                             String reason = ex.getMessage() == null ? ex.getClass().getSimpleName() : ex.getMessage();
                             failures.add(source.getName() + " — " + reason);
                         }
@@ -1351,7 +1353,7 @@ public class FileNestGUI {
                         .append("Added: ").append(added)
                         .append("\nSkipped / already registered: ").append(skipped)
                         .append("\nFailed: ").append(failures.size());
-                if (isCancelled()) summary.append("\nImport cancelled. Completed files were kept; the file being processed was discarded.");
+                if (cancelRequested.get()) summary.append("\nImport cancelled. Completed files were kept; the file being processed was discarded.");
                 int shown = Math.min(12, failures.size());
                 if (shown > 0) {
                     summary.append("\n\nFiles that could not be imported:");
@@ -1370,7 +1372,7 @@ public class FileNestGUI {
             protected void done() {
                 progressDialog.dispose();
                 refreshAll();
-                if (isCancelled()) {
+                if (cancelRequested.get()) {
                     status("Import cancelled. Completed files were kept.");
                     return;
                 }
@@ -1394,7 +1396,7 @@ public class FileNestGUI {
         cancelButton.addActionListener(e -> {
             cancelButton.setEnabled(false);
             cancelButton.setText("Cancelling...");
-            importer.cancel(true);
+            importer.cancelRequested.set(true);
         });
         importer.addPropertyChangeListener(event -> {
             if ("progress".equals(event.getPropertyName())) {
