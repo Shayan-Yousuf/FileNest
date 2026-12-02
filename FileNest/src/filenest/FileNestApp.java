@@ -224,6 +224,13 @@ public class FileNestApp {
 
         // START: addPhysicalFile - Handles the addPhysicalFile operation in the FileNest application.
         FileRecord addPhysicalFile(String folderId, Path source, boolean copy) throws IOException {
+            return addPhysicalFile(folderId, source, copy, () -> Thread.currentThread().isInterrupted());
+        }
+
+        // Cancellable import overload. The cancellation check is polled during copy and hashing.
+        FileRecord addPhysicalFile(String folderId, Path source, boolean copy,
+                java.util.function.BooleanSupplier cancelled) throws IOException {
+            checkImportCancelled(cancelled);
             Path original = source.toAbsolutePath().normalize();
             if (!Files.isRegularFile(original) || !Files.isReadable(original))
                 throw new IOException("Select a readable file.");
@@ -253,8 +260,7 @@ public class FileNestApp {
                     try {
                         // The destination was atomically reserved with createFile, so another
                         // import cannot claim the same name between selection and copying.
-                        Files.copy(original, stored, StandardCopyOption.REPLACE_EXISTING,
-                                StandardCopyOption.COPY_ATTRIBUTES);
+                        copyPhysicalFile(original, stored, cancelled);
                         copied = true;
                     } catch (IOException | RuntimeException ex) {
                         try { Files.deleteIfExists(stored); }
@@ -270,7 +276,7 @@ public class FileNestApp {
                 long size = Files.size(stored);
                 if (size > capacityBytes - totalSize())
                     throw new IllegalArgumentException("The FileNest 10 GB simulated capacity would be exceeded.");
-                String fingerprint = hashPhysicalFile(stored);
+                String fingerprint = hashPhysicalFile(stored, cancelled);
                 String id = UUID.randomUUID().toString();
                 FileNode node = new FileNode(id, name, folder);
                 FileRecord record = new FileRecord(id, name, folderId, size, "", stored.toString(), copy, fingerprint);
@@ -302,6 +308,33 @@ public class FileNestApp {
          * Reserves a collision-free name in storage and in the target virtual folder.
          * Files.createFile performs the reservation atomically.
          */
+        // Checks whether the user cancelled the current import.
+        private void checkImportCancelled(java.util.function.BooleanSupplier cancelled) {
+            if (Thread.currentThread().isInterrupted() || cancelled.getAsBoolean())
+                throw new java.util.concurrent.CancellationException("Import cancelled by user.");
+        }
+
+        // Copies in chunks so cancellation can stop a large video without waiting for the full copy.
+        private void copyPhysicalFile(Path source, Path destination,
+                java.util.function.BooleanSupplier cancelled) throws IOException {
+            try (InputStream in = Files.newInputStream(source);
+                 OutputStream out = Files.newOutputStream(destination, java.nio.file.StandardOpenOption.WRITE,
+                         java.nio.file.StandardOpenOption.TRUNCATE_EXISTING)) {
+                byte[] buffer = new byte[1024 * 1024];
+                int read;
+                while ((read = in.read(buffer)) != -1) {
+                    checkImportCancelled(cancelled);
+                    out.write(buffer, 0, read);
+                }
+            }
+            checkImportCancelled(cancelled);
+            try {
+                Files.setLastModifiedTime(destination, Files.getLastModifiedTime(source));
+            } catch (IOException ignored) {
+                // File content is more important than preserving optional timestamp metadata.
+            }
+        }
+
         // START: reserveCopyDestination - Handles the reserveCopyDestination operation in the FileNest application.
         private Path reserveCopyDestination(Path storage, String fileName, FolderNode folder) throws IOException {
             String base = fileName;
@@ -327,13 +360,21 @@ public class FileNestApp {
 
         // START: hashPhysicalFile - Calculates a SHA-256 fingerprint by reading a physical file in chunks.
         private String hashPhysicalFile(Path file) throws IOException {
+            return hashPhysicalFile(file, () -> Thread.currentThread().isInterrupted());
+        }
+
+        private String hashPhysicalFile(Path file, java.util.function.BooleanSupplier cancelled) throws IOException {
             try {
                 MessageDigest digest = MessageDigest.getInstance("SHA-256");
                 try (InputStream in = Files.newInputStream(file)) {
                     byte[] buffer = new byte[8192];
                     int read;
-                    while ((read = in.read(buffer)) != -1) digest.update(buffer, 0, read);
+                    while ((read = in.read(buffer)) != -1) {
+                        checkImportCancelled(cancelled);
+                        digest.update(buffer, 0, read);
+                    }
                 }
+                checkImportCancelled(cancelled);
                 return HexFormat.of().formatHex(digest.digest());
             } catch (NoSuchAlgorithmException ex) {
                 throw new IllegalStateException("SHA-256 is unavailable.", ex);
