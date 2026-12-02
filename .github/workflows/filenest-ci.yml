@@ -11,6 +11,9 @@ on:
       - ".github/workflows/filenest-ci.yml"
   workflow_dispatch:
 
+permissions:
+  contents: write
+
 jobs:
   build-and-package:
     runs-on: ubuntu-latest
@@ -48,7 +51,21 @@ jobs:
           echo "Class major-version bytes: $class_major (003d means Java 17)"
           test "$class_major" = "003d"
 
-      - name: Upload executable JAR
+      - name: Commit updated executable JAR to main
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        working-directory: .
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add FileNest/FileNest.jar
+          if ! git diff --cached --quiet; then
+            git commit -m "Build updated Java 17 executable JAR"
+            git push
+          else
+            echo "FileNest.jar is already up to date."
+          fi
+
+      - name: Upload executable JAR artifact
         uses: actions/upload-artifact@v4
         with:
           name: FileNest-Java17
