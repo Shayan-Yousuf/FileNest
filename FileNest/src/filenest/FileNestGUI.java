@@ -1519,16 +1519,43 @@ public class FileNestGUI {
     // END: deleteSelected
     }
 
-    // START: searchFiles - Runs filename prefix search using the Trie index.
+    // START: searchFiles - Searches file names with the Trie and folder names in the folder index.
     private void searchFiles() {
         String query = searchField.getText().trim();
         if (query.isEmpty()) { refreshTable(); return; }
-        List<FileRecord> results = fs.searchPrefix(query);
-        tableModel.setRowCount(0);
-        for (FileRecord r : results) {
-            tableModel.addRow(new Object[]{r.name, r.physicalPath == null ? "File" : (r.managedCopy ? "PC Copy" : "PC Link"), formatBytes(r.size), formatTime(r.lastAccess), r.accessCount, r.id});
+
+        String normalizedQuery = query.toLowerCase(Locale.ROOT);
+        List<FsNode> results = new ArrayList<>();
+
+        // STEP 1 - Retrieve matching files efficiently from the Trie prefix index.
+        for (FileRecord record : fs.searchPrefix(query)) {
+            try { results.add(fs.findNode(record.id)); }
+            catch (RuntimeException ignored) { /* Skip stale file-index entries. */ }
         }
-        status(results.size() + " result(s) for prefix \"" + query + "\" (Trie search).");
+
+        // STEP 2 - Include folders whose names start with the same case-insensitive prefix.
+        for (FolderNode folder : fs.folders.values()) {
+            if (folder != fs.root && folder.name.toLowerCase(Locale.ROOT).startsWith(normalizedQuery)) {
+                results.add(folder);
+            }
+        }
+
+        // STEP 3 - Display files and folders together in alphabetical order.
+        results.sort(Comparator.comparing(node -> node.name.toLowerCase(Locale.ROOT)));
+        tableModel.setRowCount(0);
+        for (FsNode node : results) {
+            if (node instanceof FolderNode folder) {
+                tableModel.addRow(new Object[]{folder.name, "Folder", formatBytes(fs.folderSize(folder)), "—", "—", folder.id});
+            } else if (node instanceof FileNode) {
+                FileRecord record = fs.records.get(node.id);
+                if (record != null) {
+                    tableModel.addRow(new Object[]{record.name,
+                            record.physicalPath == null ? "File" : (record.managedCopy ? "PC Copy" : "PC Link"),
+                            formatBytes(record.size), formatTime(record.lastAccess), record.accessCount, record.id});
+                }
+            }
+        }
+        status(results.size() + " file/folder result(s) for prefix \"" + query + "\".");
     // END: searchFiles
     }
 
