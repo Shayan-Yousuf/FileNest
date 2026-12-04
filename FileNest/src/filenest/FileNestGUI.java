@@ -1074,8 +1074,9 @@ public class FileNestGUI {
             SwingWorker<ScanResult, Void> worker = new SwingWorker<>() {
                 @Override protected ScanResult doInBackground() {
                     ScanResult result = new ScanResult(scanScope);
-                    scanPath(scanTarget, result.findings, result.cleanableScripts, result.scanned);
-                    return result;
+                    int[] scanned = {0};
+                    scanPath(scanTarget, result.findings, result.cleanableScripts, scanned);
+                    return new ScanResult(scanScope, result.findings, result.cleanableScripts, scanned[0]);
                 }
                 @Override protected void done() {
                     frame.setCursor(previousCursor);
