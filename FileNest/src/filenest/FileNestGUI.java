@@ -1054,79 +1054,141 @@ public class FileNestGUI {
 
     // START: scanSelection - Starts the selected-file or selected-folder content scan and displays findings.
     private void scanSelection() {
-        // SCAN START: This method runs when the user clicks the Scan button.
-        // It determines whether the user is browsing a real PC folder or FileNest's virtual tree,
-        // sends the selected target to the appropriate recursive scanner, and displays warnings.
-        // The scan reports suspicious indicators only; it does not claim to be a full antivirus.
+        // SCAN START: Large physical-folder scans run off the Swing Event Dispatch Thread.
+        // Snapshot the selected path on the EDT; the worker performs only file I/O and analysis.
+        if (pcBrowsePath != null) {
+            Path target = pcBrowsePath;
+            int row = fileTable.getSelectedRow();
+            if (row >= 0) {
+                String key = String.valueOf(tableModel.getValueAt(fileTable.convertRowIndexToModel(row), 5));
+                File entry = pcBrowseEntries.get(key);
+                if (entry != null) target = entry.toPath();
+            }
+            final Path scanTarget = target.toAbsolutePath().normalize();
+            final String scanScope = scanTarget.toString();
+            final JButton scanButton = findActionButton("Scan");
+            if (scanButton != null) scanButton.setEnabled(false);
+            Cursor previousCursor = frame.getCursor();
+            frame.setCursor(Cursor.getPredefinedCursor(Cursor.WAIT_CURSOR));
+            status("Scanning selected PC location in the background...");
+            SwingWorker<ScanResult, Void> worker = new SwingWorker<>() {
+                @Override protected ScanResult doInBackground() {
+                    ScanResult result = new ScanResult(scanScope);
+                    scanPath(scanTarget, result.findings, result.cleanableScripts, result.scanned);
+                    return result;
+                }
+                @Override protected void done() {
+                    frame.setCursor(previousCursor);
+                    if (scanButton != null) scanButton.setEnabled(true);
+                    try {
+                        showScanReport(get());
+                    } catch (InterruptedException ex) {
+                        Thread.currentThread().interrupt();
+                        status("Security scan was interrupted.");
+                    } catch (java.util.concurrent.ExecutionException ex) {
+                        Throwable cause = ex.getCause() == null ? ex : ex.getCause();
+                        error("Scan could not be completed: " + cause.getMessage());
+                    }
+                }
+            };
+            worker.execute();
+            return;
+        }
+
+        // Virtual FileNest records are scanned synchronously because their in-memory model
+        // is owned by the EDT; this avoids reading a tree while the user changes it.
         List<String> findings = new ArrayList<>();
         List<Path> cleanableScripts = new ArrayList<>();
         List<FileRecord> simulatedRecords = new ArrayList<>();
         int[] scanned = {0};
-        String scanScope = "current folder";
-
-        // STEP 1 - Determine the scan target and scan either the PC path or FileNest item.
+        FsNode selected = null;
+        int row = fileTable.getSelectedRow();
+        if (row >= 0) {
+            String id = String.valueOf(tableModel.getValueAt(fileTable.convertRowIndexToModel(row), 5));
+            try { selected = fs.findNode(id); } catch (RuntimeException ignored) { }
+        }
+        if (selected == null) selected = fs.folders.get(currentFolderId);
+        if (selected == null) selected = fs.root;
+        String scanScope = selected instanceof FolderNode folder
+                ? fs.folderPath(folder) : fs.folderPath(selected.parent) + "/" + selected.name;
         try {
-            if (pcBrowsePath != null) {
-                int row = fileTable.getSelectedRow();
-                Path target = pcBrowsePath;
-                if (row >= 0) {
-                    String key = String.valueOf(tableModel.getValueAt(fileTable.convertRowIndexToModel(row), 5));
-                    File entry = pcBrowseEntries.get(key);
-                    if (entry != null) target = entry.toPath();
-                }
-                scanScope = target.toAbsolutePath().normalize().toString();
-                scanPath(target, findings, cleanableScripts, scanned);
-            } else {
-                FsNode selected = null;
-                int row = fileTable.getSelectedRow();
-                if (row >= 0) {
-                    String id = String.valueOf(tableModel.getValueAt(fileTable.convertRowIndexToModel(row), 5));
-                    try { selected = fs.findNode(id); } catch (RuntimeException ignored) { }
-                }
-                if (selected == null) selected = fs.folders.get(currentFolderId);
-                if (selected == null) selected = fs.root;
-                scanScope = selected instanceof FolderNode folder
-                        ? fs.folderPath(folder) : fs.folderPath(selected.parent) + "/" + selected.name;
-                scanFileSystemNode(selected, findings, cleanableScripts, simulatedRecords, scanned);
-            }
+            scanFileSystemNode(selected, findings, cleanableScripts, simulatedRecords, scanned);
         } catch (RuntimeException ex) {
             error("Scan could not be completed: " + ex.getMessage());
             return;
         }
+        showScanReport(new ScanResult(scanScope, findings, cleanableScripts, scanned[0]));
+        // SCAN END: the selected virtual item has been scanned and its report displayed.
+    // END: scanSelection
+    }
 
-        // STEP 2 - Build a readable scan report with the number of checked files and warnings.
-        StringBuilder report = new StringBuilder();
-        report.append("Scan scope: ").append(scanScope)
-              .append("\nOnly this selected item and its contents were scanned.\n\n")
-              .append("Files checked: ").append(scanned[0])
-              .append("\nPotential warnings: ").append(findings.size());
-        if (findings.isEmpty()) {
-            report.append("\n\nNo suspicious patterns were detected by FileNest's basic scanner.");
-        } else {
-            report.append("\n\nFindings (heuristic warnings):");
-            int shown = Math.min(20, findings.size());
-            for (int i = 0; i < shown; i++) report.append("\n• ").append(findings.get(i));
-            if (findings.size() > shown) report.append("\n…and ").append(findings.size() - shown).append(" more.");
+    private static final class ScanResult {
+        final String scope;
+        final List<String> findings;
+        final List<Path> cleanableScripts;
+        final int scanned;
+        ScanResult(String scope) {
+            this(scope, new ArrayList<>(), new ArrayList<>(), 0);
         }
+        ScanResult(String scope, List<String> findings, List<Path> cleanableScripts, int scanned) {
+            this.scope = scope;
+            this.findings = findings;
+            this.cleanableScripts = cleanableScripts;
+            this.scanned = scanned;
+        }
+    }
 
-        // STEP 3 - Offer separate cleaned copies for eligible scripts; original files are preserved.
-        if (!cleanableScripts.isEmpty()) {
-            report.append("\n\n").append(cleanableScripts.size())
+    // Builds the same safety report on the EDT after either scan path completes.
+    private void showScanReport(ScanResult result) {
+        StringBuilder report = new StringBuilder();
+        report.append("Scan scope: ").append(result.scope)
+              .append("\\nOnly this selected item and its contents were scanned.\\n\\n")
+              .append("Files checked: ").append(result.scanned)
+              .append("\\nPotential warnings: ").append(result.findings.size());
+        if (result.findings.isEmpty()) {
+            report.append("\\n\\nNo suspicious patterns were detected by FileNest's basic scanner.");
+        } else {
+            report.append("\\n\\nFindings (heuristic warnings):");
+            int shown = Math.min(20, result.findings.size());
+            for (int i = 0; i < shown; i++) report.append("\\n• ").append(result.findings.get(i));
+            if (result.findings.size() > shown) report.append("\\n…and ").append(result.findings.size() - shown).append(" more.");
+        }
+        if (!result.cleanableScripts.isEmpty()) {
+            report.append("\\n\\n").append(result.cleanableScripts.size())
                   .append(" script file(s) contain suspicious command lines.");
-            report.append("\nFileNest can create cleaned copies with matching lines removed. Originals will not be changed.");
-            int choice = JOptionPane.showConfirmDialog(frame, report.toString() + "\n\nCreate cleaned copies now?",
-                    "FileNest Security Scan", JOptionPane.YES_NO_OPTION, findings.isEmpty()
+            report.append("\\nFileNest can create cleaned copies with matching lines removed. Originals will not be changed.");
+            int choice = JOptionPane.showConfirmDialog(frame, report.toString() + "\\n\\nCreate cleaned copies now?",
+                    "FileNest Security Scan", JOptionPane.YES_NO_OPTION, result.findings.isEmpty()
                             ? JOptionPane.INFORMATION_MESSAGE : JOptionPane.WARNING_MESSAGE);
-            if (choice == JOptionPane.YES_OPTION) createCleanedCopies(cleanableScripts);
+            if (choice == JOptionPane.YES_OPTION) createCleanedCopies(result.cleanableScripts);
         } else {
             JOptionPane.showMessageDialog(frame, report.toString()
-                    + "\n\nNo files were modified. Files that look risky need review with a trusted antivirus.",
-                    "FileNest Security Scan", findings.isEmpty()
+                    + "\\n\\nNo files were modified. Files that look risky need review with a trusted antivirus.",
+                    "FileNest Security Scan", result.findings.isEmpty()
                             ? JOptionPane.INFORMATION_MESSAGE : JOptionPane.WARNING_MESSAGE);
         }
-        status("Security scan finished: " + scanned[0] + " file(s), " + findings.size() + " warning(s).");
-        // SCAN END: findings have been shown and the scan status has been updated.
-    // END: scanSelection
+        status("Security scan finished: " + result.scanned + " file(s), "
+                + result.findings.size() + " warning(s).");
+    }
+
+    // Locates the named workspace action button so the scan control can be disabled while busy.
+    private JButton findActionButton(String label) {
+        for (Component component : frame.getContentPane().getComponents()) {
+            JButton found = findButton(component, label);
+            if (found != null) return found;
+        }
+        return null;
+    }
+
+    private JButton findButton(Component component, String label) {
+        if (component instanceof JButton button && label.equals(button.getText())) return button;
+        if (component instanceof Container container) {
+            for (Component child : container.getComponents()) {
+                JButton found = findButton(child, label);
+                if (found != null) return found;
+            }
+        }
+        return null;
     }
 
     // SCAN HELPER: Recursively visits FileNest's virtual folder tree and checks each file record.
