@@ -34,6 +34,12 @@ jobs:
           mkdir -p out
           javac --release 17 -Xlint:all -d out src/filenest/FileNestApp.java src/filenest/FileNestGUI.java
 
+      - name: Compile and run regression checks
+        working-directory: FileNest
+        run: |
+          javac --release 17 -Xlint:all -cp out -d out tests/filenest/FileNestRegressionTest.java
+          java -ea -cp out filenest.FileNestRegressionTest
+
       - name: Build executable JAR
         working-directory: FileNest
         run: |
