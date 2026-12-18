@@ -652,11 +652,27 @@ public class FileNestApp {
 
         // START: save - Serializes the folder tree, file metadata, and LRU order into a snapshot.
         void save(File file) throws IOException {
-            try (DataOutputStream out = new DataOutputStream(new BufferedOutputStream(new FileOutputStream(file)))) {
-                out.writeUTF("FILENEST"); out.writeInt(4); out.writeLong(capacityBytes);
-                writeFolder(out, root);
-                out.writeInt(lru.size());
-                for (String id : lru.keySet()) out.writeUTF(id);
+            Path target = file.toPath().toAbsolutePath();
+            Path parent = target.getParent();
+            if (parent == null) throw new IOException("Save destination has no parent directory.");
+            Files.createDirectories(parent);
+            Path temporary = Files.createTempFile(parent, ".filenest-", ".tmp");
+            boolean committed = false;
+            try {
+                try (DataOutputStream out = new DataOutputStream(new BufferedOutputStream(Files.newOutputStream(temporary)))) {
+                    out.writeUTF("FILENEST"); out.writeInt(4); out.writeLong(capacityBytes);
+                    writeFolder(out, root);
+                    out.writeInt(lru.size());
+                    for (String id : lru.keySet()) out.writeUTF(id);
+                }
+                try {
+                    Files.move(temporary, target, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
+                } catch (java.nio.file.AtomicMoveNotSupportedException ex) {
+                    Files.move(temporary, target, StandardCopyOption.REPLACE_EXISTING);
+                }
+                committed = true;
+            } finally {
+                if (!committed) Files.deleteIfExists(temporary);
             }
         // END: save
         }
@@ -682,10 +698,12 @@ public class FileNestApp {
             try (DataInputStream in = new DataInputStream(new BufferedInputStream(new FileInputStream(file)))) {
                 if (!"FILENEST".equals(in.readUTF())) throw new IOException("Not a FileNest save file.");
                 int version = in.readInt(); if (version != 3 && version != 4) throw new IOException("Unsupported save version: " + version);
-                in.readLong();
+                long savedCapacity = in.readLong();
+                if (savedCapacity != capacityBytes) throw new IOException("Save file capacity does not match this FileNest version.");
                 String rootId = in.readUTF(); String rootName = in.readUTF(); int rootCount = in.readInt();
                 if (!parsed.root.id.equals(rootId) || !parsed.root.name.equals(rootName)) throw new IOException("Invalid root folder in save file.");
-                parsed.readFolderEntries(in, parsed.root, rootCount, version);
+                parsed.readFolderEntries(in, parsed.root, rootCount, version, 0);
+                if (parsed.totalSize() > capacityBytes) throw new IOException("Saved files exceed the FileNest storage capacity.");
                 int lruCount = in.readInt();
                 if (lruCount != parsed.records.size()) throw new IOException("Invalid LRU index in save file.");
                 List<String> savedOrder = new ArrayList<>(); Set<String> seen = new HashSet<>();
@@ -694,9 +712,14 @@ public class FileNestApp {
                     if (!parsed.records.containsKey(id) || !seen.add(id)) throw new IOException("Invalid file ID in saved LRU index.");
                     savedOrder.add(id);
                 }
+                if (in.read() != -1) throw new IOException("Unexpected trailing data in save file.");
                 parsed.lru.clear();
                 for (String id : savedOrder) parsed.lru.put(id, Boolean.TRUE);
-            } catch (EOFException ex) { throw new IOException("Save file is incomplete or corrupted.", ex); }
+            } catch (EOFException ex) {
+                throw new IOException("Save file is incomplete or corrupted.", ex);
+            } catch (java.nio.file.InvalidPathException | IllegalArgumentException ex) {
+                throw new IOException("Save file contains invalid metadata.", ex);
+            }
             // Adopt only after the complete snapshot has parsed, so a bad file cannot wipe the current session.
             reset();
             root.addAllChildren(parsed.root.children);
@@ -729,24 +752,31 @@ public class FileNestApp {
         // END: readContent
         }
         // START: readFolder - Reads a folder's children from the snapshot stream.
-        private void readFolder(DataInputStream in, FolderNode folder, int version) throws IOException {
+        private void readFolder(DataInputStream in, FolderNode folder, int version, int depth) throws IOException {
             int count = in.readInt();
-            readFolderEntries(in, folder, count, version);
+            readFolderEntries(in, folder, count, version, depth);
         // END: readFolder
         }
         // START: readFolderEntries - Reconstructs folder and file entries and registers their indexes while loading.
-        private void readFolderEntries(DataInputStream in, FolderNode folder, int count, int version) throws IOException {
+        private void readFolderEntries(DataInputStream in, FolderNode folder, int count, int version, int depth) throws IOException {
+            if (count < 0 || count > 100_000) throw new IOException("Invalid child count in save file.");
+            if (depth > 256) throw new IOException("Folder nesting exceeds the supported save depth.");
             for (int i=0; i<count; i++) {
                 boolean isFolder = in.readBoolean();
                 if (isFolder) {
                     String id=in.readUTF(), name=in.readUTF();
+                    validateSnapshotEntry(id, name, folder);
+                    if (folders.containsKey(id) || records.containsKey(id)) throw new IOException("Duplicate node ID in save file.");
                     FolderNode child=new FolderNode(id,name,folder); folder.addChild(child); folders.put(id,child);
-                    readFolder(in,child,version);
+                    readFolder(in,child,version,depth + 1);
                 } else {
                     String id=in.readUTF(), name=in.readUTF(); long size=in.readLong(); String content=readContent(in);
                     long accesses=in.readLong(), epoch=in.readLong();
                     String physicalPath = version >= 4 ? in.readUTF() : "";
                     boolean managedCopy = version >= 4 && in.readBoolean();
+                    validateSnapshotEntry(id, name, folder);
+                    if (folders.containsKey(id) || records.containsKey(id)) throw new IOException("Duplicate node ID in save file.");
+                    if (size < 0 || accesses < 0) throw new IOException("Negative file size or access count in save file.");
                     FileNode node=new FileNode(id,name,folder); folder.addChild(node);
                     FileRecord r;
                     if (!physicalPath.isEmpty()) {
@@ -758,6 +788,13 @@ public class FileNestApp {
                 }
             }
         // END: readFolderEntries
+        }
+
+        private void validateSnapshotEntry(String id, String name, FolderNode parent) throws IOException {
+            if (id == null || id.isBlank() || root.id.equals(id)) throw new IOException("Invalid node ID in save file.");
+            try { validateName(name); }
+            catch (IllegalArgumentException ex) { throw new IOException("Invalid file or folder name in save file.", ex); }
+            if (parent.children.containsKey(name)) throw new IOException("Duplicate sibling name in save file: " + name);
         }
         // START: reset - Clears the current in-memory indexes and undo state before loading a snapshot.
         private void reset() {
