@@ -18,6 +18,7 @@ public final class FileNestRegressionTest {
         testRecursiveDeleteAndIndexRestoration();
         testDuplicateIndexAndPrefixSearch();
         testSaveLoadRoundTrip();
+        testCorruptLoadPreservesSession();
         System.out.println("FileNest regression checks passed: " + checks);
     }
 
@@ -97,6 +98,28 @@ public final class FileNestRegressionTest {
             check(restored.records.values().iterator().next().content.equals("persist me"),
                     "load restores simulated content");
             check(!restored.canUndo(), "load starts with an empty undo history");
+        } finally {
+            Files.deleteIfExists(snapshot.toPath());
+        }
+    }
+
+
+    private static void testCorruptLoadPreservesSession() throws Exception {
+        FileNestApp.FileSystemManager fs = new FileNestApp.FileSystemManager();
+        FileNestApp.FolderNode live = fs.createFolder("root", "KeepMe");
+        fs.createFile(live.id, "live.txt", 4, "safe");
+        File snapshot = Files.createTempFile("filenest-corrupt-", ".fns").toFile();
+        try {
+            fs.save(snapshot);
+            Files.write(snapshot.toPath(), new byte[] { 0x55, 0x66 }, java.nio.file.StandardOpenOption.APPEND);
+            try {
+                fs.load(snapshot);
+                throw new AssertionError("load must reject trailing bytes");
+            } catch (java.io.IOException expected) {
+                check(fs.folders.containsKey(live.id), "failed load preserves the existing folder tree");
+                check(fs.records.values().stream().anyMatch(r -> r.name.equals("live.txt")),
+                        "failed load preserves existing file records");
+            }
         } finally {
             Files.deleteIfExists(snapshot.toPath());
         }
