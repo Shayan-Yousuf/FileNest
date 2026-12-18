@@ -717,7 +717,7 @@ public class FileNestApp {
                 for (String id : savedOrder) parsed.lru.put(id, Boolean.TRUE);
             } catch (EOFException ex) {
                 throw new IOException("Save file is incomplete or corrupted.", ex);
-            } catch (java.nio.file.InvalidPathException | IllegalArgumentException ex) {
+            } catch (IllegalArgumentException ex) {
                 throw new IOException("Save file contains invalid metadata.", ex);
             }
             // Adopt only after the complete snapshot has parsed, so a bad file cannot wipe the current session.
